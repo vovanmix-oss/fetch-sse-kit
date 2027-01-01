@@ -25,6 +25,10 @@ for await (const ev of streamSse('https://api.example.com/v1/responses', {
 }
 ```
 
+## Real-World Verification
+
+Run `npm run verify:real` to stream 500 chunked UTF-8/CRLF SSE events from a live loopback `node:http` server, simulate a mid-stream TCP drop after event 250, and verify lossless `Last-Event-ID` + `Mcp-Session-Id` resumption.
+
 ## License
 
 MIT

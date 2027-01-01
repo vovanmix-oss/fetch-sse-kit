@@ -147,6 +147,9 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       }
     }
     if (lastEventId) {
+      for (const k of Object.keys(hdrs)) {
+        if (k.toLowerCase() === 'last-event-id') delete hdrs[k];
+      }
       hdrs['Last-Event-ID'] = lastEventId;
     }
     if (sessionId && !Object.keys(hdrs).some((k) => k.toLowerCase() === 'mcp-session-id')) {
@@ -182,19 +185,21 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       const errBody = await readErrorBody(response);
       if (retryStatuses.has(response.status) && attempt < maxRetries && !options.signal?.aborted) {
         const rawRa = (response.headers.get('retry-after') ?? '').trim();
-        let explicitMs = serverRetryMs;
+        let retryAfterMs: number | undefined;
         if (rawRa) {
           const sec = Number(rawRa);
           if (Number.isFinite(sec) && sec >= 0) {
-            explicitMs = sec * 1000;
+            retryAfterMs = Math.round(sec * 1000);
           } else {
             const dateMs = Date.parse(rawRa);
             if (!Number.isNaN(dateMs)) {
-              explicitMs = Math.max(0, dateMs - Date.now());
+              retryAfterMs = Math.max(0, dateMs - Date.now());
             }
           }
         }
-        const delay = computeBackoff(attempt++, explicitMs, options);
+        const delay = retryAfterMs !== undefined
+          ? (attempt++, retryAfterMs)
+          : computeBackoff(attempt++, serverRetryMs, options);
         await abortableSleep(delay, options.signal);
         continue;
       }
@@ -206,6 +211,10 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       );
     }
 
+    if (response.status === 202 || response.status === 204) {
+      await response.body?.cancel().catch(() => {});
+      return;
+    }
     const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
     if (options.allowJsonResponse && contentType.includes('application/json')) {
       const text = await response.text();
@@ -252,22 +261,26 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
         const { done, value } = await readWithAbort(reader, options.signal);
         if (done) {
           parser.flush();
-          while (queue.length > 0) {
-            yield queue.shift()!;
+          lastEventId = parser.getLastEventId();
+          for (let i = 0; i < queue.length; i += 1) {
+            yield queue[i]!;
             if (options.signal?.aborted) {
               throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
             }
           }
+          queue.length = 0;
           break;
         }
         if (value) {
           parser.feed(value);
-          while (queue.length > 0) {
-            yield queue.shift()!;
+          lastEventId = parser.getLastEventId();
+          for (let i = 0; i < queue.length; i += 1) {
+            yield queue[i]!;
             if (options.signal?.aborted) {
               throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
             }
           }
+          queue.length = 0;
         }
       }
     } catch (readErr) {
@@ -384,7 +397,14 @@ export async function fetchEventSource(
         return;
       }
       const waitMs = typeof retryDelay === 'number' ? retryDelay : (init.defaultRetryIntervalMs ?? 1000);
-      await abortableSleep(waitMs, init.signal);
+      try {
+        await abortableSleep(waitMs, init.signal);
+      } catch (sleepErr) {
+        if (init.signal?.aborted) {
+          return;
+        }
+        throw sleepErr;
+      }
       continue;
     }
   }
