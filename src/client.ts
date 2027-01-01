@@ -317,7 +317,9 @@ export interface FetchEventSourceInit {
   onopen?: (response: Response) => Promise<void> | void;
   onmessage?: (ev: SseMessage) => void;
   onclose?: () => void;
-  onerror?: (err: unknown) => number | null | undefined | void;
+  onerror?: (err: unknown) => Promise<number | null | undefined | void> | number | null | undefined | void;
+  /** Default retry interval in ms when `onerror` returns `undefined` (matches `@microsoft/fetch-event-source` 1000ms default). */
+  defaultRetryIntervalMs?: number;
 }
 
 export async function fetchEventSource(
@@ -362,13 +364,18 @@ export async function fetchEventSource(
       if (!init.onerror) {
         throw err;
       }
-      // Match @microsoft/fetch-event-source contract: if onerror rethrows, stop; if it returns number, retry after ms
-      const retryDelay = init.onerror(err);
-      if (typeof retryDelay === 'number' && retryDelay >= 0) {
-        await abortableSleep(retryDelay, init.signal);
-        continue;
+      // Match @microsoft/fetch-event-source contract:
+      // - rethrow -> abort and reject
+      // - return number >= 0 -> retry after number ms
+      // - return undefined -> retry after defaultRetryIntervalMs (1000ms)
+      // - return null or negative -> stop cleanly without throwing
+      const retryDelay = await init.onerror(err);
+      if (retryDelay === null || (typeof retryDelay === 'number' && retryDelay < 0)) {
+        return;
       }
-      return;
+      const waitMs = typeof retryDelay === 'number' ? retryDelay : (init.defaultRetryIntervalMs ?? 1000);
+      await abortableSleep(waitMs, init.signal);
+      continue;
     }
   }
 }
