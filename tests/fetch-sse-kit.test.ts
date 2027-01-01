@@ -131,3 +131,21 @@ test('AbortController cancels underlying ReadableStream reader immediately witho
     (err: unknown) => err instanceof SseHttpError && err.status === 401 && (err.body as { code: string }).code === 'invalid_token',
   );
 });
+
+import { SseParser } from '../src/index.js';
+
+test('SseParser preserves CRLF state across empty intermediate chunks and discards unterminated EOF frames per WHATWG spec', () => {
+  const events: Array<{ event: string; data: string }> = [];
+  const p = new SseParser({ onEvent: (e) => events.push({ event: e.event, data: e.data }) });
+  p.feed('data: hello\r');
+  p.feed(new Uint8Array(0)); // empty TCP packet between \r and \n
+  p.feed('\n\r');
+  p.feed(new Uint8Array(0));
+  p.feed('\n');
+  assert.deepEqual(events, [{ event: 'message', data: 'hello' }]);
+
+  // Unterminated frame without blank line at EOF must be discarded on flush()
+  p.feed('data: partial-truncated');
+  p.flush();
+  assert.equal(events.length, 1);
+});

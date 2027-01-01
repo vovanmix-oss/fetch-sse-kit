@@ -1,0 +1,12 @@
+# fetch-sse-kit
+
+Zero-dependency WHATWG `fetch` Server-Sent Events (SSE) and MCP Streamable-HTTP streaming client (`AsyncGenerator` + `@microsoft/fetch-event-source` drop-in adapter) with `Last-Event-ID`, `Mcp-Session-Id`, `Retry-After` (seconds & HTTP-date), and jittered backoff.
+
+## Install
+`npm install fetch-sse-kit`
+
+## Exports (`import { ... } from 'fetch-sse-kit'`)
+- `streamSse(url, options?)`: `AsyncGenerator<SseMessage>` (`{ event, data, id, retry? }`). Cancels underlying reader cleanly on `break` or `AbortSignal`.
+- `fetchEventSource(url, init)`: Drop-in callback adapter compatible with `@microsoft/fetch-event-source`.
+- `SseParser({ onEvent, onRetry?, onComment?, initialLastEventId? })`: Standalone incremental `\r\n` / `\n` / `\r` & multi-byte UTF-8 SSE frame parser.
+- `SseHttpError`: Structured HTTP error (`status`, `statusText`, `contentType`, `body`).

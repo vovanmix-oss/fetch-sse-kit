@@ -56,6 +56,9 @@ export class SseParser {
         text = text.slice(1);
       }
     }
+    if (text.length === 0) {
+      return;
+    }
     if (this.trailingCr) {
       this.trailingCr = false;
       if (text.startsWith('\n')) {
@@ -84,6 +87,7 @@ export class SseParser {
   }
 
   flush(): void {
+    this.trailingCr = false;
     const tail = this.decoder.decode();
     if (tail) this.feed(tail);
     if (this.buffer.length > 0) {
@@ -91,6 +95,8 @@ export class SseParser {
       this.buffer = '';
       this.processLine(rem);
     }
+    // Per WHATWG SSE spec: an unterminated event at EOF without a trailing blank line is discarded
+    this.resetFrame();
   }
 
   resetFrame(): void {

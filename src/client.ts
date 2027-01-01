@@ -181,9 +181,19 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
     if (!response.ok) {
       const errBody = await readErrorBody(response);
       if (retryStatuses.has(response.status) && attempt < maxRetries && !options.signal?.aborted) {
-        const retryAfterHdr = Number(response.headers.get('retry-after') ?? '');
-        const explicitMs =
-          Number.isFinite(retryAfterHdr) && retryAfterHdr > 0 ? retryAfterHdr * 1000 : serverRetryMs;
+        const rawRa = (response.headers.get('retry-after') ?? '').trim();
+        let explicitMs = serverRetryMs;
+        if (rawRa) {
+          const sec = Number(rawRa);
+          if (Number.isFinite(sec) && sec >= 0) {
+            explicitMs = sec * 1000;
+          } else {
+            const dateMs = Date.parse(rawRa);
+            if (!Number.isNaN(dateMs)) {
+              explicitMs = Math.max(0, dateMs - Date.now());
+            }
+          }
+        }
         const delay = computeBackoff(attempt++, explicitMs, options);
         await abortableSleep(delay, options.signal);
         continue;
