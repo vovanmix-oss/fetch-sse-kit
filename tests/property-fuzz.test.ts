@@ -31,14 +31,41 @@ describe('fast-check differential fuzzing vs eventsource-parser & WHATWG SSE inv
   it('matches eventsource-parser across 160 random byte-split UTF-8 & mixed CR/LF/CRLF streams', () => {
     const enc = new TextEncoder();
 
+    // Exact regression test for the Node 24 split-double-BOM counterexample shrunk by fast-check on CI:
+    {
+      const splitDoubleBom = enc.encode('\uFEFF\uFEFFretry: 0\nevent: \n\n');
+      const retries: number[] = [];
+      const p = new SseParser({ onEvent: () => {}, onRetry: (r) => retries.push(r) });
+      p.feed(splitDoubleBom.subarray(0, 1));
+      p.feed(splitDoubleBom.subarray(1, 6));
+      p.feed(splitDoubleBom.subarray(6));
+      p.flush();
+      assert.deepEqual(retries, []);
+    }
+
     fc.assert(
       fc.property(
         fc.constantFrom('', '\uFEFF', '\uFEFF\uFEFF'),
         fc.array(fc.tuple(lineArb, lineSepArb), { minLength: 1, maxLength: 25 }),
         fc.array(fc.integer({ min: 0, max: 11 }), { minLength: 1, maxLength: 40 }),
         (bomPrefix, pairs, chunkSizes) => {
-          // eventsource-parser takes decoded strings and relies on standard TextDecoder (ignoreBOM: false) for single BOM stripping
-          const dec = new TextDecoder('utf-8');
+          // Use ignoreBOM: true + single JS BOM strip for the reference feed too, avoiding Node 24's
+          // C++ TextDecoder(ignoreBOM:false) double-BOM strip when chunk 1 splits [0xEF] from [0xBB,0xBF,0xEF,0xBB,0xBF]
+          const dec = new TextDecoder('utf-8', { ignoreBOM: true });
+          let refFirstChunk = true;
+          const feedRef = (refParser: ReturnType<typeof createParser>, s: string): void => {
+            if (s.length === 0) return;
+            let chunk = s;
+            if (refFirstChunk) {
+              refFirstChunk = false;
+              if (chunk.charCodeAt(0) === 0xfeff) {
+                chunk = chunk.slice(1);
+                if (chunk.length === 0) return;
+              }
+            }
+            refParser.feed(chunk);
+          };
+
           const fullStream = bomPrefix + pairs.map(([l, sep]) => l + sep).join('') + '\n';
           const bytes = enc.encode(fullStream);
 
@@ -69,20 +96,15 @@ describe('fast-check differential fuzzing vs eventsource-parser & WHATWG SSE inv
             const slice = bytes.subarray(offset, offset + size);
             offset += size;
             ours.feed(slice);
-            const decodedChunk = dec.decode(slice, { stream: true });
-            if (decodedChunk.length > 0) {
-              ref.feed(decodedChunk);
-            }
+            feedRef(ref, dec.decode(slice, { stream: true }));
             if (size === 0 && offset < bytes.length) {
               const one = bytes.subarray(offset, offset + 1);
               offset += 1;
               ours.feed(one);
-              const d1 = dec.decode(one, { stream: true });
-              if (d1.length > 0) ref.feed(d1);
+              feedRef(ref, dec.decode(one, { stream: true }));
             }
           }
-          const tail = dec.decode();
-          if (tail.length > 0) ref.feed(tail);
+          feedRef(ref, dec.decode());
           ours.flush();
 
           assert.deepEqual(ourEvents, refEvents);
