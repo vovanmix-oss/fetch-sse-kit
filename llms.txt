@@ -1,12 +1,19 @@
 # fetch-sse-kit
 
-Zero-dependency WHATWG `fetch` Server-Sent Events (SSE) and MCP Streamable-HTTP streaming client (`AsyncGenerator` + `@microsoft/fetch-event-source` drop-in adapter) with `Last-Event-ID`, `Mcp-Session-Id`, `Retry-After` (seconds & HTTP-date), and jittered backoff.
+Zero-dependency WHATWG `fetch` Server-Sent Events (SSE) and MCP Streamable-HTTP client (`AsyncGenerator` + `@microsoft/fetch-event-source` drop-in adapter + CLI) for Node.js >= 18.18.0, Bun, Deno, Cloudflare Workers, and browsers.
 
 ## Install
 `npm install fetch-sse-kit`
 
 ## Exports (`import { ... } from 'fetch-sse-kit'`)
-- `streamSse(url, options?)`: `AsyncGenerator<SseMessage>` (`{ event, data, id, retry? }`). Cancels underlying reader cleanly on `break` or `AbortSignal`.
-- `fetchEventSource(url, init)`: Drop-in callback adapter compatible with `@microsoft/fetch-event-source`.
-- `SseParser({ onEvent, onRetry?, onComment?, initialLastEventId? })`: Standalone incremental `\r\n` / `\n` / `\r` & multi-byte UTF-8 SSE frame parser.
-- `SseHttpError`: Structured HTTP error (`status`, `statusText`, `contentType`, `body`).
+- `streamSse(url, options?)`: `AsyncGenerator<SseMessage, void, void>` (`{ event, data, id, retry? }`). Supports `method`, `headers` (object or async function), `body`, `jsonBody`, `signal`, `fetch`, `initialLastEventId`, `onLastEventId`, `mcpSessionId`, `onSessionId`, `onResponse`, `onComment`, `reconnectOnClose`, `maxRetries`, `initialRetryMs`, `maxRetryMs`, `jitterRatio`, `retryOnStatus`, and `allowJsonResponse`. Cancels reader cleanly on `break` or `AbortSignal`.
+- `fetchEventSource(url, init?)`: Callback adapter compatible with `@microsoft/fetch-event-source` (`onopen`, `onmessage`, `onclose`, `onerror`, `defaultRetryIntervalMs`; `openWhenHidden` accepted as a cross-runtime no-op).
+- `new SseParser({ onEvent, onRetry?, onComment?, onId?, initialLastEventId? })`: Linear O(N) incremental WHATWG SSE parser supporting `\r\n` / `\n` / `\r`, single leading UTF-8 BOM stripping, and arbitrary multi-byte UTF-8 chunk boundaries.
+- `computeBackoff(attempt, serverRetryMs, options)`: Bounded exponential jittered backoff calculator.
+- `SseHttpError`: Structured HTTP/content-type error (`status`, `statusText`, `contentType`, `body`).
+- `EventStreamContentType`: `'text/event-stream'`.
+- Types: `SseMessage`, `SseParserCallbacks`, `StreamSseOptions`, `DynamicHeaders`, `FetchEventSourceInit`.
+
+## CLI
+- `npx fetch-sse-kit <URL> [--method GET|POST] [--header "K: V"] [--json-body '<json>'] [--last-event-id ID] [--mcp-session-id ID] [--max-events N] [--max-retries N] [--timeout-ms MS] [--allow-json] [--json]`
+- Exit codes: `0` success, `1` HTTP/stream/timeout error, `2` usage/URL/argument error (structured JSON on stdout when `--json` is set).

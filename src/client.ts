@@ -1,5 +1,10 @@
 import { EventStreamContentType, SseParser, type SseMessage } from './parser.js';
 
+const MAX_TIMER_MS = 2_147_483_647;
+const DEFAULT_MAX_RETRY_MS = 15_000;
+const DEFAULT_MAX_RETRY_AFTER_MS = 60_000;
+const MAX_ERROR_BODY_CHARS = 65_536;
+
 export class SseHttpError extends Error {
   readonly status: number;
   readonly statusText: string;
@@ -29,6 +34,8 @@ export interface StreamSseOptions {
   signal?: AbortSignal;
   fetch?: typeof globalThis.fetch;
   initialLastEventId?: string;
+  /** Invoked whenever an `id:` field (including `id:`-only priming frames or empty `id:` resets) is received. */
+  onLastEventId?: (id: string) => void;
   /** Initial MCP session identifier (`Mcp-Session-Id`), echoed automatically on reconnects. */
   mcpSessionId?: string;
   onSessionId?: (sessionId: string) => void;
@@ -46,6 +53,42 @@ export interface StreamSseOptions {
 }
 
 const DEFAULT_RETRY_STATUSES = [408, 429, 500, 502, 503, 504];
+
+function extractMediaType(contentTypeHeader: string | null): string {
+  if (!contentTypeHeader) return '';
+  return contentTypeHeader.split(';', 1)[0]!.trim().toLowerCase();
+}
+
+function isJsonMediaType(mediaType: string): boolean {
+  return mediaType === 'application/json' || mediaType.endsWith('+json');
+}
+
+function stripHeaderCaseInsensitive(headers: Record<string, string>, lowerName: string): void {
+  for (const key of Object.keys(headers)) {
+    if (key.toLowerCase() === lowerName) {
+      delete headers[key];
+    }
+  }
+}
+
+function parseRetryAfterMs(rawHeader: string | null, maxCapMs: number): number | undefined {
+  const raw = (rawHeader ?? '').trim();
+  if (!raw) return undefined;
+  let parsedMs: number | undefined;
+  if (/^\d+(?:\.\d+)?$/.test(raw)) {
+    const sec = Number(raw);
+    if (Number.isFinite(sec) && sec >= 0) {
+      parsedMs = Math.round(sec * 1000);
+    }
+  } else {
+    const dateMs = Date.parse(raw);
+    if (!Number.isNaN(dateMs)) {
+      parsedMs = Math.max(0, dateMs - Date.now());
+    }
+  }
+  if (parsedMs === undefined) return undefined;
+  return Math.min(parsedMs, maxCapMs, MAX_TIMER_MS);
+}
 
 async function readWithAbort(
   reader: ReadableStreamDefaultReader<Uint8Array>,
@@ -79,6 +122,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) {
     return Promise.reject(signal.reason ?? new DOMException('Aborted', 'AbortError'));
   }
+  const safeMs = Number.isFinite(ms) ? Math.min(Math.max(0, Math.round(ms)), MAX_TIMER_MS) : 0;
   return new Promise<void>((resolve, reject) => {
     const onAbort = (): void => {
       clearTimeout(timer);
@@ -87,7 +131,7 @@ function abortableSleep(ms: number, signal?: AbortSignal): Promise<void> {
     const timer = setTimeout(() => {
       signal?.removeEventListener('abort', onAbort);
       resolve();
-    }, ms);
+    }, safeMs);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
@@ -98,10 +142,38 @@ async function resolveHeaders(h?: DynamicHeaders): Promise<Record<string, string
   return { ...h };
 }
 
-async function readErrorBody(res: Response): Promise<unknown> {
-  const ct = res.headers.get('content-type') ?? '';
-  const text = await res.text().catch(() => '');
-  if (ct.includes('application/json') && text) {
+async function readErrorBody(res: Response, signal?: AbortSignal): Promise<unknown> {
+  const mediaType = extractMediaType(res.headers.get('content-type'));
+  let text = '';
+  if (res.body) {
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    try {
+      while (text.length < MAX_ERROR_BODY_CHARS) {
+        const { done, value } = await readWithAbort(reader, signal);
+        if (done) {
+          text += decoder.decode();
+          break;
+        }
+        if (value) {
+          text += decoder.decode(value, { stream: true });
+        }
+      }
+      if (text.length > MAX_ERROR_BODY_CHARS) {
+        text = text.slice(0, MAX_ERROR_BODY_CHARS);
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+  } else {
+    text = await res.text().catch(() => '');
+    if (text.length > MAX_ERROR_BODY_CHARS) {
+      text = text.slice(0, MAX_ERROR_BODY_CHARS);
+    }
+  }
+  if (isJsonMediaType(mediaType) && text) {
     try {
       return JSON.parse(text);
     } catch {
@@ -116,14 +188,31 @@ async function readErrorBody(res: Response): Promise<unknown> {
  * `AsyncGenerator<SseMessage>` with automatic `Last-Event-ID`, `Mcp-Session-Id`,
  * exponential jittered backoff, and leak-free reader cancellation on `break` or `AbortController.abort()`.
  */
-export async function* streamSse(url: string | URL, options: StreamSseOptions = {}): AsyncGenerator<SseMessage, void, void> {
+export async function* streamSse(
+  url: string | URL,
+  options: StreamSseOptions = {},
+): AsyncGenerator<SseMessage, void, void> {
   const fetchFn = options.fetch ?? globalThis.fetch;
-  const method = (options.method ?? (options.jsonBody !== undefined || options.body !== undefined ? 'POST' : 'GET')).toUpperCase();
+  const method = (
+    options.method ?? (options.jsonBody !== undefined || options.body !== undefined ? 'POST' : 'GET')
+  ).toUpperCase();
+  if (
+    (method === 'GET' || method === 'HEAD') &&
+    (options.jsonBody !== undefined || (options.body !== undefined && options.body !== null))
+  ) {
+    throw new TypeError(`Cannot attach a request body to HTTP ${method} request`);
+  }
+
   const reconnectOnClose = options.reconnectOnClose ?? method === 'GET';
-  const maxRetries = options.maxRetries ?? 3;
+  const maxRetries =
+    options.maxRetries !== undefined && Number.isFinite(options.maxRetries)
+      ? Math.max(0, Math.trunc(options.maxRetries))
+      : 3;
   let serverRetryMs: number | undefined;
   let lastEventId = options.initialLastEventId ?? '';
+  let hasSeenId = options.initialLastEventId !== undefined;
   let sessionId = options.mcpSessionId ?? '';
+  let serverSetSession = false;
   const retryStatuses = new Set(options.retryOnStatus ?? DEFAULT_RETRY_STATUSES);
 
   let attempt = 0;
@@ -146,14 +235,17 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
         hdrs['Content-Type'] = 'application/json';
       }
     }
-    if (lastEventId) {
-      for (const k of Object.keys(hdrs)) {
-        if (k.toLowerCase() === 'last-event-id') delete hdrs[k];
+    if (hasSeenId) {
+      stripHeaderCaseInsensitive(hdrs, 'last-event-id');
+      if (lastEventId.length > 0) {
+        hdrs['Last-Event-ID'] = lastEventId;
       }
-      hdrs['Last-Event-ID'] = lastEventId;
     }
-    if (sessionId && !Object.keys(hdrs).some((k) => k.toLowerCase() === 'mcp-session-id')) {
-      hdrs['Mcp-Session-Id'] = sessionId;
+    if (sessionId) {
+      if (serverSetSession || !Object.keys(hdrs).some((k) => k.toLowerCase() === 'mcp-session-id')) {
+        stripHeaderCaseInsensitive(hdrs, 'mcp-session-id');
+        hdrs['Mcp-Session-Id'] = sessionId;
+      }
     }
 
     let response: Response;
@@ -174,35 +266,37 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
     }
 
     const respSession = response.headers.get('mcp-session-id');
-    if (respSession && respSession !== sessionId) {
-      sessionId = respSession;
-      options.onSessionId?.(respSession);
+    if (respSession) {
+      serverSetSession = true;
+      if (respSession !== sessionId) {
+        sessionId = respSession;
+        options.onSessionId?.(respSession);
+      }
     }
 
-    await options.onResponse?.(response);
+    if (options.onResponse) {
+      try {
+        await options.onResponse(response);
+      } catch (onRespErr) {
+        await response.body?.cancel().catch(() => {});
+        throw onRespErr;
+      }
+    }
 
     if (!response.ok) {
-      const errBody = await readErrorBody(response);
       if (retryStatuses.has(response.status) && attempt < maxRetries && !options.signal?.aborted) {
-        const rawRa = (response.headers.get('retry-after') ?? '').trim();
-        let retryAfterMs: number | undefined;
-        if (rawRa) {
-          const sec = Number(rawRa);
-          if (Number.isFinite(sec) && sec >= 0) {
-            retryAfterMs = Math.round(sec * 1000);
-          } else {
-            const dateMs = Date.parse(rawRa);
-            if (!Number.isNaN(dateMs)) {
-              retryAfterMs = Math.max(0, dateMs - Date.now());
-            }
-          }
-        }
-        const delay = retryAfterMs !== undefined
-          ? (attempt++, retryAfterMs)
-          : computeBackoff(attempt++, serverRetryMs, options);
+        await response.body?.cancel().catch(() => {});
+        const maxRetryAfterCap =
+          options.maxRetryMs !== undefined && Number.isFinite(options.maxRetryMs)
+            ? Math.max(0, options.maxRetryMs)
+            : DEFAULT_MAX_RETRY_AFTER_MS;
+        const retryAfterMs = parseRetryAfterMs(response.headers.get('retry-after'), maxRetryAfterCap);
+        const delay =
+          retryAfterMs !== undefined ? (attempt++, retryAfterMs) : computeBackoff(attempt++, serverRetryMs, options);
         await abortableSleep(delay, options.signal);
         continue;
       }
+      const errBody = await readErrorBody(response, options.signal);
       throw new SseHttpError(
         response.status,
         response.statusText,
@@ -215,18 +309,19 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       await response.body?.cancel().catch(() => {});
       return;
     }
-    const contentType = (response.headers.get('content-type') ?? '').toLowerCase();
-    if (options.allowJsonResponse && contentType.includes('application/json')) {
+    const rawContentType = response.headers.get('content-type') ?? '';
+    const mediaType = extractMediaType(rawContentType);
+    if (options.allowJsonResponse && isJsonMediaType(mediaType)) {
       const text = await response.text();
       yield { event: 'json', data: text, id: lastEventId };
       return;
     }
-    if (!contentType.includes(EventStreamContentType)) {
-      const errBody = await readErrorBody(response);
+    if (mediaType !== EventStreamContentType) {
+      const errBody = await readErrorBody(response, options.signal);
       throw new SseHttpError(
         response.status,
-        `Expected content-type '${EventStreamContentType}', got '${contentType}'`,
-        contentType,
+        `Expected content-type '${EventStreamContentType}', got '${rawContentType.toLowerCase()}'`,
+        rawContentType,
         errBody,
       );
     }
@@ -235,12 +330,14 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       return;
     }
 
-    // Connection succeeded -> reset consecutive error attempt counter
-    attempt = 0;
-
     const queue: SseMessage[] = [];
     const parser = new SseParser({
-      initialLastEventId: lastEventId,
+      ...(hasSeenId ? { initialLastEventId: lastEventId } : {}),
+      onId: (id) => {
+        lastEventId = id;
+        hasSeenId = true;
+        options.onLastEventId?.(id);
+      },
       onEvent: (msg) => {
         lastEventId = msg.id;
         queue.push(msg);
@@ -263,6 +360,7 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
           parser.flush();
           lastEventId = parser.getLastEventId();
           for (let i = 0; i < queue.length; i += 1) {
+            attempt = 0;
             yield queue[i]!;
             if (options.signal?.aborted) {
               throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -275,6 +373,7 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
           parser.feed(value);
           lastEventId = parser.getLastEventId();
           for (let i = 0; i < queue.length; i += 1) {
+            attempt = 0;
             yield queue[i]!;
             if (options.signal?.aborted) {
               throw options.signal.reason ?? new DOMException('Aborted', 'AbortError');
@@ -302,10 +401,7 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
       continue;
     }
 
-    if (!reconnectOnClose) {
-      return;
-    }
-    if (attempt >= maxRetries) {
+    if (!reconnectOnClose || attempt >= maxRetries) {
       return;
     }
     const delay = computeBackoff(attempt++, serverRetryMs, options);
@@ -313,18 +409,22 @@ export async function* streamSse(url: string | URL, options: StreamSseOptions = 
   }
 }
 
-function computeBackoff(
+export function computeBackoff(
   attempt: number,
   serverRetryMs: number | undefined,
   options: StreamSseOptions,
 ): number {
-  const base = serverRetryMs ?? options.initialRetryMs ?? 500;
-  const max = options.maxRetryMs ?? 15_000;
-  const raw = Math.min(max, base * 2 ** attempt);
-  const jitter = options.jitterRatio ?? 0.2;
-  if (jitter <= 0) return raw;
+  const rawBase = serverRetryMs ?? options.initialRetryMs ?? 500;
+  const base = Number.isFinite(rawBase) ? Math.max(0, rawBase) : 500;
+  const rawMax = options.maxRetryMs ?? DEFAULT_MAX_RETRY_MS;
+  const max = Number.isFinite(rawMax) ? Math.min(Math.max(0, rawMax), MAX_TIMER_MS) : DEFAULT_MAX_RETRY_MS;
+  const safeAttempt = Number.isFinite(attempt) ? Math.min(Math.max(0, Math.trunc(attempt)), 30) : 0;
+  const raw = Math.min(max, base * 2 ** safeAttempt);
+  const rawJitter = options.jitterRatio ?? 0.2;
+  const jitter = Number.isFinite(rawJitter) ? Math.min(Math.max(0, rawJitter), 1) : 0.2;
+  if (jitter <= 0) return Math.round(raw);
   const factor = 1 - jitter / 2 + Math.random() * jitter;
-  return Math.round(raw * factor);
+  return Math.min(MAX_TIMER_MS, Math.max(0, Math.round(raw * factor)));
 }
 
 /**
@@ -336,6 +436,7 @@ export interface FetchEventSourceInit {
   body?: BodyInit | null;
   signal?: AbortSignal;
   fetch?: typeof globalThis.fetch;
+  /** Accepted as a universal cross-runtime no-op so Node.js / Workers code never touches `document`. */
   openWhenHidden?: boolean;
   onopen?: (response: Response) => Promise<void> | void;
   onmessage?: (ev: SseMessage) => void;
@@ -349,9 +450,10 @@ export async function fetchEventSource(
   input: string | URL,
   init: FetchEventSourceInit = {},
 ): Promise<void> {
-  // Note: `openWhenHidden` is accepted cleanly without touching `document` in Node/Workers!
   void init.openWhenHidden;
   let lastEventId = '';
+  let hasSeenId = false;
+  let sessionId = '';
 
   while (true) {
     try {
@@ -361,14 +463,22 @@ export async function fetchEventSource(
         body: init.body,
         signal: init.signal,
         fetch: init.fetch,
-        initialLastEventId: lastEventId,
+        ...(hasSeenId ? { initialLastEventId: lastEventId } : {}),
+        ...(sessionId ? { mcpSessionId: sessionId } : {}),
+        onLastEventId: (id) => {
+          lastEventId = id;
+          hasSeenId = true;
+        },
+        onSessionId: (sid) => {
+          sessionId = sid;
+        },
         reconnectOnClose: false,
         maxRetries: 0,
         onResponse: async (res) => {
           if (init.onopen) {
             await init.onopen(res);
           } else if (!res.ok) {
-            const body = await readErrorBody(res);
+            const body = await readErrorBody(res, init.signal);
             throw new SseHttpError(res.status, res.statusText, res.headers.get('content-type') ?? '', body);
           }
         },
@@ -387,16 +497,14 @@ export async function fetchEventSource(
       if (!init.onerror) {
         throw err;
       }
-      // Match @microsoft/fetch-event-source contract:
-      // - rethrow -> abort and reject
-      // - return number >= 0 -> retry after number ms
-      // - return undefined -> retry after defaultRetryIntervalMs (1000ms)
-      // - return null or negative -> stop cleanly without throwing
       const retryDelay = await init.onerror(err);
       if (retryDelay === null || (typeof retryDelay === 'number' && retryDelay < 0)) {
         return;
       }
-      const waitMs = typeof retryDelay === 'number' ? retryDelay : (init.defaultRetryIntervalMs ?? 1000);
+      const waitMs =
+        typeof retryDelay === 'number' && Number.isFinite(retryDelay)
+          ? retryDelay
+          : (init.defaultRetryIntervalMs ?? 1000);
       try {
         await abortableSleep(waitMs, init.signal);
       } catch (sleepErr) {

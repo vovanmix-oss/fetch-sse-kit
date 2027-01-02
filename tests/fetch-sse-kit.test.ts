@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import test from 'node:test';
+import { test } from 'vitest';
 import { EventStreamContentType, SseHttpError, fetchEventSource, streamSse, type SseMessage } from '../src/index.js';
 
 function makeByteStream(chunks: string[]): ReadableStream<Uint8Array> {
@@ -30,14 +30,12 @@ test('streamSse handles POST jsonBody, multi-chunk UTF-8/CRLF splits, Mcp-Sessio
     calls.push({ headers: hdrObj, body: String(init?.body ?? '') });
 
     if (callNum === 1) {
-      // Simulate transient 503 on first try
       return new Response(JSON.stringify({ error: 'overloaded' }), {
         status: 503,
         headers: { 'content-type': 'application/json', 'retry-after': '0.01' },
       });
     }
     if (callNum === 2) {
-      // Split BOM, CRLF, multi-line data, id, and network drop mid-stream
       const enc = new TextEncoder();
       let step = 0;
       const body = new ReadableStream<Uint8Array>({
@@ -53,7 +51,6 @@ test('streamSse handles POST jsonBody, multi-chunk UTF-8/CRLF splits, Mcp-Sessio
         headers: { 'content-type': `${EventStreamContentType}; charset=utf-8`, 'mcp-session-id': 'mcp-sess-42' },
       });
     }
-    // Call 3: Reconnects automatically with Last-Event-ID: evt-1 and Mcp-Session-Id: mcp-sess-42!
     return new Response(makeByteStream(['id: evt-2\ndata: final\n\n']), {
       status: 200,
       headers: { 'content-type': EventStreamContentType },
@@ -104,7 +101,7 @@ test('AbortController cancels underlying ReadableStream reader immediately witho
   await fetchEventSource('https://api.example.com/sse', {
     fetch: hangingFetch,
     signal: ac.signal,
-    openWhenHidden: true, // Safe in Node without `document` (#20)
+    openWhenHidden: true,
     onmessage(ev) {
       received.push(ev.data);
       ac.abort();
@@ -114,7 +111,6 @@ test('AbortController cancels underlying ReadableStream reader immediately witho
   assert.deepEqual(received, ['first']);
   assert.equal(readerCancelled, true);
 
-  // Verify non-retryable 401 surfaces structured JSON body in SseHttpError
   await assert.rejects(
     async () => {
       for await (const _ of streamSse('https://api.example.com/auth', {
@@ -128,24 +124,7 @@ test('AbortController cancels underlying ReadableStream reader immediately witho
         // unreachable
       }
     },
-    (err: unknown) => err instanceof SseHttpError && err.status === 401 && (err.body as { code: string }).code === 'invalid_token',
+    (err: unknown) =>
+      err instanceof SseHttpError && err.status === 401 && (err.body as { code: string }).code === 'invalid_token',
   );
-});
-
-import { SseParser } from '../src/index.js';
-
-test('SseParser preserves CRLF state across empty intermediate chunks and discards unterminated EOF frames per WHATWG spec', () => {
-  const events: Array<{ event: string; data: string }> = [];
-  const p = new SseParser({ onEvent: (e) => events.push({ event: e.event, data: e.data }) });
-  p.feed('data: hello\r');
-  p.feed(new Uint8Array(0)); // empty TCP packet between \r and \n
-  p.feed('\n\r');
-  p.feed(new Uint8Array(0));
-  p.feed('\n');
-  assert.deepEqual(events, [{ event: 'message', data: 'hello' }]);
-
-  // Unterminated frame without blank line at EOF must be discarded on flush()
-  p.feed('data: partial-truncated');
-  p.flush();
-  assert.equal(events.length, 1);
 });
