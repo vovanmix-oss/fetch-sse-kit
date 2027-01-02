@@ -1,6 +1,6 @@
 # fetch-sse-kit
 
-Zero-dependency universal (`Node.js >= 18.18.0`, Bun, Deno, Cloudflare Workers, Browser) **`POST`/`GET` `fetch` Server-Sent Events (SSE) and MCP Streamable-HTTP client** — engineered as a modern replacement for unmaintained `@microsoft/fetch-event-source`.
+Zero-dependency universal (`Node.js >= 18.18.0`, Bun, Deno, Cloudflare Workers, Browser) **`POST`/`GET` `fetch` Server-Sent Events (SSE) and MCP Streamable-HTTP client** — engineered as an actively maintained modern replacement for `@microsoft/fetch-event-source` (unreleased on npm since `v2.0.1` in April 2021).
 
 ## Key Improvements Over `@microsoft/fetch-event-source`
 
